@@ -9,11 +9,37 @@ pub const MATCH_THRESHOLD: f32 = 0.5;
 /// Minimum brightness gain of the face region under the IR strobe (liveness).
 pub const LIVENESS_MIN_DELTA: f32 = 8.0;
 const MIN_LIVE_MATCHES: usize = 2;
+/// Enrollment quality gates: detector confidence and face width in pixels.
+const MIN_ENROLL_SCORE: f32 = 0.75;
+const MIN_ENROLL_FACE_WIDTH: f32 = 80.0;
+/// Embeddings kept per enrollment round, spread across the burst.
+pub const SAMPLES_PER_ROUND: usize = 4;
 
 pub struct Engine {
     det: Detector,
     emb: Embedder,
     device: String,
+}
+
+/// One lit frame that contained a face.
+pub struct Capture {
+    pub embedding: Vec<f32>,
+    pub delta: f32,
+    pub score: f32,
+    pub face_width: f32,
+}
+
+impl Capture {
+    fn good_for_enrollment(&self) -> bool {
+        self.delta >= LIVENESS_MIN_DELTA && self.score >= MIN_ENROLL_SCORE && self.face_width >= MIN_ENROLL_FACE_WIDTH
+    }
+}
+
+/// A labelled enrolled embedding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template {
+    pub label: String,
+    pub embedding: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,13 +63,13 @@ impl Engine {
         })
     }
 
-    /// Capture a burst and return (embedding, strobe delta) for each lit frame containing a face.
-    pub fn scan(&self) -> Result<Vec<(Vec<f32>, f32)>> {
+    /// Capture a burst and return every lit frame containing a face.
+    pub fn scan(&self) -> Result<Vec<Capture>> {
         self.scan_until(|_| false)
     }
 
     /// Like `scan`, but stops processing frames once `done` returns true for the results so far.
-    fn scan_until(&self, mut done: impl FnMut(&[(Vec<f32>, f32)]) -> bool) -> Result<Vec<(Vec<f32>, f32)>> {
+    fn scan_until(&self, mut done: impl FnMut(&[Capture]) -> bool) -> Result<Vec<Capture>> {
         let frames = facet_camera::capture(&self.device, 4, 14)?;
         let means: Vec<f32> = frames.iter().map(Frame::mean).collect();
         let lo = means.iter().cloned().fold(f32::MAX, f32::min);
@@ -66,7 +92,12 @@ impl Engine {
             let img = Gray { w: lit.width as usize, h: lit.height as usize, data: &lit.gray };
             if let Some(face) = self.det.detect(&img, 0.6)?.first() {
                 let delta = region_delta(lit, dark, &face.bbox);
-                out.push((self.emb.embed(&align(&img, face))?, delta));
+                out.push(Capture {
+                    embedding: self.emb.embed(&align(&img, face))?,
+                    delta,
+                    score: face.score,
+                    face_width: face.bbox[2],
+                });
                 if done(&out) {
                     break;
                 }
@@ -75,22 +106,20 @@ impl Engine {
         Ok(out)
     }
 
-    pub fn enroll(&self, store: &Path) -> Result<usize> {
-        let live: Vec<_> = self.scan()?.into_iter().filter(|(_, d)| *d >= LIVENESS_MIN_DELTA).collect();
-        ensure!(live.len() >= 3, "no live face found ({} usable frames)", live.len());
-        let text: Vec<String> = live
-            .iter()
-            .map(|(e, _)| e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "))
-            .collect();
-        write_private(store, &text.join("\n"))?;
-        Ok(live.len())
+    /// One enrollment round: returns up to `SAMPLES_PER_ROUND` quality-checked captures,
+    /// evenly spread over the burst so they differ slightly in pose.
+    pub fn enroll_round(&self) -> Result<Vec<Capture>> {
+        let good: Vec<Capture> = self.scan()?.into_iter().filter(Capture::good_for_enrollment).collect();
+        ensure!(good.len() >= 2, "no clear live face found ({} usable frames); face the camera in good light", good.len());
+        Ok(spread(good, SAMPLES_PER_ROUND))
     }
 
     pub fn verify(&self, store: &Path) -> Result<Verdict> {
-        let enrolled = load(store)?;
-        let to_sample = |(e, delta): &(Vec<f32>, f32)| Sample {
-            similarity: enrolled.iter().map(|g| cosine(g, e)).fold(f32::MIN, f32::max),
-            delta: *delta,
+        let enrolled = load_templates(store)?;
+        ensure!(!enrolled.is_empty(), "no enrollment");
+        let to_sample = |c: &Capture| Sample {
+            similarity: enrolled.iter().map(|t| cosine(&t.embedding, &c.embedding)).fold(f32::MIN, f32::max),
+            delta: c.delta,
         };
         let accepted = |s: &Sample| s.similarity >= MATCH_THRESHOLD && s.delta >= LIVENESS_MIN_DELTA;
         let scanned = self.scan_until(|out| out.iter().map(to_sample).filter(accepted).count() >= MIN_LIVE_MATCHES)?;
@@ -128,14 +157,60 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn load(path: &Path) -> Result<Vec<Vec<f32>>> {
-    let text = std::fs::read_to_string(path)?;
-    let v: Vec<Vec<f32>> = text
-        .lines()
-        .map(|l| l.split(' ').map(|x| x.parse()).collect::<Result<_, _>>())
-        .collect::<Result<_, _>>()?;
-    ensure!(!v.is_empty(), "empty enrollment");
-    Ok(v)
+/// Pick `n` items evenly spaced across `v`.
+fn spread<T>(v: Vec<T>, n: usize) -> Vec<T> {
+    if v.len() <= n {
+        return v;
+    }
+    let step = v.len() as f32 / n as f32;
+    let keep: Vec<usize> = (0..n).map(|i| (i as f32 * step) as usize).collect();
+    v.into_iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, x)| x).collect()
+}
+
+/// Load templates; a missing file means nothing is enrolled. Lines are `label<TAB>floats`
+/// (a line without a tab is an unlabelled legacy entry).
+pub fn load_templates(path: &Path) -> Result<Vec<Template>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (label, nums) = l.split_once('\t').unwrap_or(("default", l));
+            Ok(Template { label: label.into(), embedding: nums.split(' ').map(str::parse).collect::<Result<_, _>>()? })
+        })
+        .collect()
+}
+
+pub fn save_templates(path: &Path, templates: &[Template]) -> Result<()> {
+    let lines: Vec<String> = templates
+        .iter()
+        .map(|t| format!("{}\t{}", t.label, t.embedding.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")))
+        .collect();
+    write_private(path, &lines.join("\n"))
+}
+
+/// Replace all templates carrying `label` with `new`, keeping the others.
+pub fn replace_label(path: &Path, label: &str, new: Vec<Vec<f32>>) -> Result<()> {
+    ensure!(
+        !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)),
+        "invalid label"
+    );
+    let mut all = load_templates(path)?;
+    all.retain(|t| t.label != label);
+    all.extend(new.into_iter().map(|embedding| Template { label: label.into(), embedding }));
+    save_templates(path, &all)
+}
+
+/// Remove templates with `label`; returns how many were removed.
+pub fn remove_label(path: &Path, label: &str) -> Result<usize> {
+    let mut all = load_templates(path)?;
+    let before = all.len();
+    all.retain(|t| t.label != label);
+    save_templates(path, &all)?;
+    Ok(before - all.len())
 }
 
 /// Path of the enrollment file for a user; rejects names that could escape the directory.
@@ -173,11 +248,25 @@ mod tests {
     fn store_roundtrip_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("facet-test-{}.emb", std::process::id()));
-        write_private(&path, "0.5 0.25\n1 2").unwrap();
-        assert_eq!(load(&path).unwrap(), vec![vec![0.5, 0.25], vec![1.0, 2.0]]);
+        replace_label(&path, "glasses", vec![vec![0.5, 0.25]]).unwrap();
+        replace_label(&path, "plain", vec![vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+        replace_label(&path, "glasses", vec![vec![9.0, 9.0]]).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        std::fs::write(&path, "").unwrap();
-        assert!(load(&path).is_err());
+        let t = load_templates(&path).unwrap();
+        assert_eq!(t.iter().filter(|t| t.label == "plain").count(), 2);
+        assert!(t.contains(&Template { label: "glasses".into(), embedding: vec![9.0, 9.0] }));
+        assert_eq!(remove_label(&path, "plain").unwrap(), 2);
+        assert_eq!(load_templates(&path).unwrap().len(), 1);
+        assert!(replace_label(&path, "bad label", vec![]).is_err());
+        std::fs::write(&path, "1 2\n").unwrap();
+        assert_eq!(load_templates(&path).unwrap()[0].label, "default");
         std::fs::remove_file(&path).unwrap();
+        assert!(load_templates(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn spread_picks_evenly() {
+        assert_eq!(spread((0..8).collect(), 4), vec![0, 2, 4, 6]);
+        assert_eq!(spread(vec![1, 2], 4), vec![1, 2]);
     }
 }

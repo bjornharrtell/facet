@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 const MAX_FAILURES: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(30);
+/// A failed scan for a user is answered from memory for this long, so callers that retry
+/// in a loop cannot keep the camera and CPU busy.
+const RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 
 fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.into())
@@ -41,6 +44,7 @@ fn main() -> anyhow::Result<()> {
     log::info!("facetd ready");
 
     let (mut failures, mut locked_until) = (0u32, Instant::now());
+    let mut last_fail: Option<(String, Instant)> = None;
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -53,6 +57,7 @@ fn main() -> anyhow::Result<()> {
                 log::warn!("auth {user}: locked out");
                 "NO\n"
             }
+            Some(("AUTH", user)) if last_fail.as_ref().is_some_and(|(u, t)| u == user && t.elapsed() < RETRY_COOLDOWN) => "NO\n",
             Some(("AUTH", user)) => match facet_core::user_store(&dir, user).and_then(|s| engine.verify(&s)) {
                 Ok(v) if v.matched => {
                     log::info!("auth {user}: ok");
@@ -62,6 +67,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(v) => {
                     log::warn!("auth {user}: no match {:?}", v.samples);
                     failures += 1;
+                    last_fail = Some((user.to_string(), Instant::now()));
                     "NO\n"
                 }
                 Err(e) => {
