@@ -1,0 +1,9 @@
+[package]
+name = "facet-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+facet-camera = { path = "../facet-camera" }
+facet-vision = { path = "../facet-vision" }
+anyhow.workspace = true

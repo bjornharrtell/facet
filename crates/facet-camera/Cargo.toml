@@ -1,0 +1,8 @@
+[package]
+name = "facet-camera"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+v4l.workspace = true
+anyhow.workspace = true

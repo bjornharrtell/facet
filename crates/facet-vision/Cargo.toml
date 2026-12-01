@@ -1,0 +1,8 @@
+[package]
+name = "facet-vision"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tract-onnx = "0.21"
+anyhow.workspace = true

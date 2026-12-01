@@ -1,0 +1,33 @@
+[Unit]
+Description=Facet face authentication daemon
+Requires=facetd.socket
+After=facetd.socket
+
+[Service]
+# Started at boot so the models are loaded before the first login or sudo.
+ExecStart=/usr/libexec/facetd
+Environment=FACET_DIR=/var/lib/facet
+Environment=FACET_MODELS=/usr/share/facet/models
+Environment=FACET_DEVICE=/dev/video2
+StateDirectory=facet
+StateDirectoryMode=0700
+Restart=on-failure
+
+# Hardening: the daemon only needs the camera and its state directory.
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[package]
+name = "pam_facet"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+test-socket = []

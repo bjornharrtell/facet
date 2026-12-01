@@ -1,0 +1,13 @@
+[package]
+name = "facet-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "facet"
+path = "src/main.rs"
+
+[dependencies]
+facet-camera = { path = "../facet-camera" }
+facet-core = { path = "../facet-core" }
+anyhow.workspace = true
